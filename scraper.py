@@ -1,6 +1,5 @@
-import os
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from playwright.sync_api import Page, sync_playwright
 
@@ -11,6 +10,8 @@ class SmartE2EScraper:
         base_url: str,
         username: str,
         password: str,
+        login_path: str = "",
+        tasks_path: str = "",
         shard_index: int = 0,
         shard_total: int = 1,
         headless: bool = True,
@@ -18,20 +19,46 @@ class SmartE2EScraper:
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
+        self.login_path = login_path
+        self.tasks_path = tasks_path
         self.shard_index = shard_index
         self.shard_total = shard_total
         self.headless = headless
 
+    def _build_url(self, path: str) -> str:
+        if not path:
+            return self.base_url
+        if path.startswith("http://") or path.startswith("https://"):
+            return path
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"{self.base_url}{path}"
+
     def login(self, page: Page) -> None:
-        page.goto(f"{self.base_url}/login", wait_until="networkidle")
-        # ปรับ selector ช่องกรอกและปุ่มล็อกอินให้ตรงกับหน้าเว็บ SmartE2E จริง
-        page.fill('input[name="username"]', self.username)
-        page.fill('input[name="password"]', self.password)
-        page.click('button[type="submit"]')
-        page.wait_for_load_state("networkidle")
+        target_url = self._build_url(self.login_path)
+        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+
+        user_input = page.locator(
+            'form#formLogin input[name="username"], input[name="username"]'
+        ).first
+        pass_input = page.locator(
+            'form#formLogin input[name="password"], input[name="password"]'
+        ).first
+        login_btn = page.locator(
+            'form#formLogin button:has-text("HR Login"), button:has-text("HR Login"), form#formLogin button[type="submit"]'
+        ).first
+
+        user_input.wait_for(state="visible", timeout=30000)
+        user_input.fill(self.username)
+
+        pass_input.wait_for(state="visible", timeout=30000)
+        pass_input.fill(self.password)
+
+        login_btn.click()
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+        time.sleep(2)
 
     def _extract_current_page_rows(self, page: Page) -> List[List[str]]:
-        """ดึงแถวข้อมูลจากตารางในหน้าปัจจุบัน"""
         rows: List[List[str]] = []
         tr_elements = page.locator("table tbody tr")
         count = tr_elements.count()
@@ -42,9 +69,8 @@ class SmartE2EScraper:
         return rows
 
     def _fetch_top_down(self, page: Page, max_pages: int = 50) -> List[List[str]]:
-        """กวาดข้อมูลจากหน้าแรกไล่ลงไป (บนลงล่าง)"""
         collected: List[List[str]] = []
-        for page_num in range(1, max_pages + 1):
+        for _ in range(1, max_pages + 1):
             rows = self._extract_current_page_rows(page)
             if not rows:
                 break
@@ -53,17 +79,17 @@ class SmartE2EScraper:
             if next_btn.count() == 0 or next_btn.first.is_disabled():
                 break
             next_btn.first.click()
-            page.wait_for_load_state("networkidle")
+            page.wait_for_load_state("domcontentloaded")
             time.sleep(0.5)
         return collected
 
     def _fetch_bottom_up(self, page: Page, max_pages: int = 50) -> List[List[str]]:
-        """กวาดข้อมูลย้อนจากหน้าท้ายขึ้นมา (ล่างขึ้นบน)"""
         collected: List[List[str]] = []
         last_btn = page.locator('button[aria-label="Last page"], .pagination-last')
         if last_btn.count() > 0 and not last_btn.first.is_disabled():
             last_btn.first.click()
-            page.wait_for_load_state("networkidle")
+            page.wait_for_load_state("domcontentloaded")
+            time.sleep(0.5)
 
         for _ in range(max_pages):
             rows = self._extract_current_page_rows(page)
@@ -74,29 +100,32 @@ class SmartE2EScraper:
             if prev_btn.count() == 0 or prev_btn.first.is_disabled():
                 break
             prev_btn.first.click()
-            page.wait_for_load_state("networkidle")
+            page.wait_for_load_state("domcontentloaded")
             time.sleep(0.5)
         return collected
 
     def run_dual_scan(self) -> List[List[str]]:
-        """รันการดึงข้อมูลสองทางแล้วรวม + กรองตาม Matrix Shard"""
         merged: Dict[str, List[str]] = {}
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless)
-            context = browser.new_context()
+            context = browser.new_context(viewport={"width": 1366, "height": 768})
             page = context.new_page()
 
             try:
                 self.login(page)
-                # ไปยังหน้าตารางงานเป้าหมายของ SmartE2E
-                page.goto(f"{self.base_url}/tasks", wait_until="networkidle")
+                if self.tasks_path:
+                    page.goto(
+                        self._build_url(self.tasks_path),
+                        wait_until="domcontentloaded",
+                        timeout=45000,
+                    )
+                    time.sleep(2)
 
                 top_rows = self._fetch_top_down(page)
                 bottom_rows = self._fetch_bottom_up(page)
 
                 for r in top_rows + bottom_rows:
-                    # ใช้คอลัมน์แรกเป็นคีย์หลัก (ปรับ index ตามโครงสร้างจริง)
                     key = "||".join(r[:2]) if len(r) >= 2 else "||".join(r)
                     if key and key not in merged:
                         merged[key] = r
@@ -105,13 +134,11 @@ class SmartE2EScraper:
 
         unique_rows = list(merged.values())
 
-        # แบ่งงานตาม Matrix Shard เพื่อลดภาระและป้องกันชนกันเมื่อรันหลายเครื่อง
         if self.shard_total > 1:
-            sharded_rows = [
+            return [
                 row
                 for idx, row in enumerate(unique_rows)
                 if (idx % self.shard_total) == self.shard_index
             ]
-            return sharded_rows
 
         return unique_rows
