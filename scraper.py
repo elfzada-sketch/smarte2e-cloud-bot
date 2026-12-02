@@ -36,7 +36,10 @@ class SmartE2EScraper:
 
     def login(self, page: Page) -> None:
         target_url = self._build_url(self.login_path)
+        print(f"[DEBUG] Navigating to: {target_url}")
         page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(3000)
+        print(f"[DEBUG] Current URL: {page.url} | Title: {page.title()}")
 
         user_input = page.locator(
             'form#formLogin input[name="username"], input[name="username"]'
@@ -48,10 +51,16 @@ class SmartE2EScraper:
             'form#formLogin button:has-text("HR Login"), button:has-text("HR Login"), form#formLogin button[type="submit"]'
         ).first
 
-        user_input.wait_for(state="visible", timeout=30000)
+        try:
+            user_input.wait_for(state="visible", timeout=20000)
+        except Exception as exc:
+            body_text = page.locator("body").inner_text().strip().replace("\n", " ")[:400]
+            print(f"[DEBUG] Body text preview: {body_text}")
+            raise exc
+
         user_input.fill(self.username)
 
-        pass_input.wait_for(state="visible", timeout=30000)
+        pass_input.wait_for(state="visible", timeout=20000)
         pass_input.fill(self.password)
 
         login_btn.click()
